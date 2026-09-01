@@ -1654,7 +1654,12 @@ the status bar's CD load/eject buttons, dropping a `.cue`/`.iso`/`.nrg`/`.chd`
 on the window, the scheduled `--insert-cd-after SECS PATH` flag, or the
 control protocol's `media.cd.insert` all eject the current disc, run the
 tray for a second of emulated time, and mount the new one with a
-medium-change unit attention for the guest's filesystem to notice.
+medium-change unit attention for the guest's filesystem to notice. A
+newly mounted disc -- at boot with a disc already configured, or after
+any runtime swap/reload above -- then spends 10 seconds of emulated time
+reporting NOT READY ("logical unit is in process of becoming ready", the
+same transient state a real drive reports while it reads the TOC) before
+medium-access commands succeed.
 
 ## `[lide]` -- a lide.device-compatible Zorro II IDE board
 

@@ -1469,6 +1469,9 @@ mod tests {
         let path = temp_cd_image(sectors);
         let mut bus = AtaBus::new();
         bus.attach_drive(0, AtapiDrive::open(&path).unwrap());
+        // These tests aren't exercising the boot spin-up window; clear it so
+        // a freshly attached drive answers as ready immediately.
+        bus.first_atapi_mut().unwrap().skip_spin_up();
         (bus, path)
     }
 
@@ -1678,6 +1681,7 @@ mod tests {
         let got = packet_read_data(&mut bus);
 
         let mut direct = crate::scsi::ScsiCdRom::open(&path).unwrap();
+        direct.skip_spin_up();
         let (exec, status) = direct.execute(&cdb, 0);
         assert_eq!(status, GOOD);
         let crate::scsi::ScsiExec::DataIn(expected) = exec else {

@@ -41,6 +41,17 @@ const CCK_PER_CD_FRAME: u32 = PAULA_CLOCK_HZ / SECTORS_PER_SECOND;
 /// READY observes the absent-then-present transition.
 const TRAY_CCK: i64 = PAULA_CLOCK_HZ as i64;
 
+/// Spin-up time after boot with a disc already in the drive, or after a
+/// tray reload/mount: real drives read the TOC before reporting ready, so
+/// a filesystem polling TEST UNIT READY sees NOT READY/"becoming ready"
+/// for a few seconds rather than an instant GOOD.
+const SPIN_UP_CCK: i64 = PAULA_CLOCK_HZ as i64 * 10;
+
+/// ASC/ASCQ for "logical unit is in process of becoming ready", reported
+/// with sense key [`SK_NOT_READY`] during the spin-up window.
+const ASC_BECOMING_READY: u8 = 0x04;
+const ASCQ_BECOMING_READY: u8 = 0x01;
+
 /// Audio playback progression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum PlayPhase {
@@ -84,6 +95,9 @@ pub struct ScsiCdRom {
     /// Disc waiting in the tray after a runtime swap; mounts (with the
     /// medium-change unit attention) when the countdown expires.
     pending: Option<PendingDisc>,
+    /// Spin-up countdown: while positive, medium-access commands report
+    /// NOT READY/"becoming ready" instead of executing.
+    spin_up_cck: i64,
 }
 
 impl ScsiCdRom {
@@ -101,6 +115,7 @@ impl ScsiCdRom {
             play_end: 0,
             audio_cck: 0,
             pending: None,
+            spin_up_cck: SPIN_UP_CCK,
         })
     }
 
@@ -114,10 +129,17 @@ impl ScsiCdRom {
         self.play == PlayPhase::Playing
     }
 
-    /// Whether the drive has emulated-time work in flight (playback or a
-    /// tray load), so its board must not be treated as idle.
+    /// Whether the drive has emulated-time work in flight (playback, a
+    /// tray load, or spin-up), so its board must not be treated as idle.
     pub fn needs_tick(&self) -> bool {
-        self.play == PlayPhase::Playing || self.pending.is_some()
+        self.play == PlayPhase::Playing || self.pending.is_some() || self.spin_up_cck > 0
+    }
+
+    /// Clear the spin-up window immediately, for tests exercising other
+    /// behaviour that don't want to model boot/insertion timing.
+    #[cfg(test)]
+    pub(crate) fn skip_spin_up(&mut self) {
+        self.spin_up_cck = 0;
     }
 
     /// Open the tray: stop playback and drop the medium. The next
@@ -126,6 +148,7 @@ impl ScsiCdRom {
         self.loaded = false;
         self.pending = None;
         self.play = PlayPhase::Idle;
+        self.spin_up_cck = 0;
     }
 
     /// Runtime disc swap: eject now and mount the new disc after the
@@ -139,7 +162,7 @@ impl ScsiCdRom {
         });
     }
 
-    /// Advance emulated time: the tray-load countdown, and CD-DA
+    /// Advance emulated time: the tray-load countdown, spin-up, and CD-DA
     /// playback streaming into the host mixer ring.
     pub fn tick(&mut self, cck: u32, cd_audio: &mut CdAudioRing) {
         if let Some(pending) = self.pending.as_mut() {
@@ -151,7 +174,11 @@ impl ScsiCdRom {
                 self.path = path;
                 self.loaded = true;
                 self.unit_attention = true;
+                self.spin_up_cck = SPIN_UP_CCK;
             }
+        }
+        if self.spin_up_cck > 0 {
+            self.spin_up_cck = (self.spin_up_cck - i64::from(cck)).max(0);
         }
         if self.play != PlayPhase::Playing {
             return;
@@ -225,11 +252,16 @@ impl ScsiCdRom {
     }
 
     fn set_sense(&mut self, key: u8, asc: u8) {
+        self.set_sense_ascq(key, asc, 0);
+    }
+
+    fn set_sense_ascq(&mut self, key: u8, asc: u8, ascq: u8) {
         self.sense = [0u8; SENSE_LEN];
         self.sense[0] = 0x70; // current error, fixed format
         self.sense[2] = key;
         self.sense[7] = 10; // additional sense length
         self.sense[12] = asc;
+        self.sense[13] = ascq;
     }
 
     fn clear_sense(&mut self) {
@@ -256,6 +288,13 @@ impl ScsiCdRom {
 
     fn check(&mut self, key: u8, asc: u8) -> (ScsiExec, u8) {
         self.set_sense(key, asc);
+        (ScsiExec::NoData, CHECK_CONDITION)
+    }
+
+    /// The spin-up window's CHECK CONDITION: NOT READY, "logical unit is
+    /// in process of becoming ready".
+    fn check_becoming_ready(&mut self) -> (ScsiExec, u8) {
+        self.set_sense_ascq(SK_NOT_READY, ASC_BECOMING_READY, ASCQ_BECOMING_READY);
         (ScsiExec::NoData, CHECK_CONDITION)
     }
 
@@ -390,6 +429,11 @@ impl ScsiCdRom {
         if !self.loaded && Self::needs_medium(op) {
             return self.check(SK_NOT_READY, ASC_MEDIUM_NOT_PRESENT);
         }
+        // Spin-up window: a disc is in the drive but the drive has not
+        // finished reading the TOC yet.
+        if self.spin_up_cck > 0 && Self::needs_medium(op) {
+            return self.check_becoming_ready();
+        }
         match op {
             // TEST UNIT READY (the medium gate above did the work)
             0x00 => (ScsiExec::NoData, GOOD),
@@ -453,6 +497,7 @@ impl ScsiCdRom {
                         if !self.loaded && self.pending.is_none() {
                             self.loaded = true;
                             self.unit_attention = true;
+                            self.spin_up_cck = SPIN_UP_CCK;
                         }
                     } else {
                         self.eject();
@@ -883,7 +928,11 @@ mod tests {
             ),
         )
         .unwrap();
-        (ScsiCdRom::open(&cue).unwrap(), vec![cue, bin])
+        let mut cd = ScsiCdRom::open(&cue).unwrap();
+        // Tests below aren't exercising the boot spin-up window; clear it so
+        // a freshly opened drive answers as ready immediately.
+        cd.skip_spin_up();
+        (cd, vec![cue, bin])
     }
 
     fn cleanup(paths: &[PathBuf]) {
@@ -1055,9 +1104,63 @@ mod tests {
             SK_UNIT_ATTENTION,
             ASC_MEDIUM_MAY_HAVE_CHANGED,
         );
+        // ...then it's spinning up for a few seconds...
+        check_sense(
+            &mut cd,
+            &[0x00, 0, 0, 0, 0, 0],
+            SK_NOT_READY,
+            ASC_BECOMING_READY,
+        );
         // ...and then the unit is ready again.
+        let mut ring = CdAudioRing::default();
+        cd.tick(SPIN_UP_CCK as u32, &mut ring);
         let (_, status) = cd.execute(&[0x00, 0, 0, 0, 0, 0], 0);
         assert_eq!(status, GOOD);
+        cleanup(&paths);
+    }
+
+    #[test]
+    fn spin_up_reports_becoming_ready_then_clears() {
+        let (mut cd, paths) = mixed_disc();
+        let mut ring = CdAudioRing::default();
+        cd.spin_up_cck = SPIN_UP_CCK;
+        assert!(cd.needs_tick());
+        check_sense(
+            &mut cd,
+            &[0x00, 0, 0, 0, 0, 0],
+            SK_NOT_READY,
+            ASC_BECOMING_READY,
+        );
+        // Data-access commands are gated the same way.
+        check_sense(
+            &mut cd,
+            &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            SK_NOT_READY,
+            ASC_BECOMING_READY,
+        );
+        // The sense entry's ASCQ names the specific condition.
+        let (_, status) = cd.execute(&[0x00, 0, 0, 0, 0, 0], 0);
+        assert_eq!(status, CHECK_CONDITION);
+        let sense = data_in(&mut cd, &[0x03, 0, 0, 0, 18, 0]);
+        assert_eq!(sense[13], ASCQ_BECOMING_READY);
+        // Short of the window, still not ready...
+        cd.tick(SPIN_UP_CCK as u32 - 1, &mut ring);
+        assert!(cd.needs_tick());
+        check_sense(
+            &mut cd,
+            &[0x00, 0, 0, 0, 0, 0],
+            SK_NOT_READY,
+            ASC_BECOMING_READY,
+        );
+        // ...and ready once it elapses.
+        cd.tick(1, &mut ring);
+        assert!(!cd.needs_tick());
+        let (_, status) = cd.execute(&[0x00, 0, 0, 0, 0, 0], 0);
+        assert_eq!(status, GOOD);
+        // INQUIRY isn't gated by spin-up.
+        cd.spin_up_cck = SPIN_UP_CCK;
+        let data = data_in(&mut cd, &[0x12, 0, 0, 0, 36, 0]);
+        assert_eq!(data[0], 0x05);
         cleanup(&paths);
     }
 
@@ -1199,6 +1302,14 @@ mod tests {
             SK_UNIT_ATTENTION,
             ASC_MEDIUM_MAY_HAVE_CHANGED,
         );
+        // The freshly mounted disc spins up before it serves data.
+        check_sense(
+            &mut cd,
+            &[0x00, 0, 0, 0, 0, 0],
+            SK_NOT_READY,
+            ASC_BECOMING_READY,
+        );
+        cd.tick(SPIN_UP_CCK as u32, &mut ring);
         // The new disc is now served: 2 sectors of 0x5A.
         let data = data_in(&mut cd, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(u32::from_be_bytes(data[0..4].try_into().unwrap()), 1);
